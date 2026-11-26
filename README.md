@@ -55,7 +55,7 @@ twutils check "/media/Shuttle/TOF-Data/2026/2610*.h5" --not-ok --csv qc.csv
 ## Python
 
 ```python
-import peaxart
+import peaxart as px
 import twutils
 
 # one call: extract and write the alpinac file
@@ -63,7 +63,7 @@ twutils.extract_to_file("run.h5", rt_start=1638, rt_stop=1647, n_jobs=8)
 
 # step by step
 result = twutils.extract("run.h5", rt_start=1638, rt_stop=1647, masses=range(20, 301),
-                         config=peaxart.ExtractionConfig(), n_jobs=8)
+                         config=px.ExtractionConfig(), n_jobs=8)
 result.peaks                       # peaxart table + compound column
 result.to_alpinac("run.frag.txt", metadata={"sample": "tank 5"})
 
