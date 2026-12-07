@@ -140,6 +140,53 @@ def test_short(tmp_path):
     assert check(write_run(tmp_path / "b.h5", n_writes=4), QCConfig(min_duration=10)).ok
 
 
+def cf3_trace(height, spike=0.0):
+    """CF3 of PeakData: baseline 0.03 with noise, a peak of ``height`` at 700 s (5 s wide), a spike of
+    one scan at 800 s."""
+    def cf3(rt):
+        noise = np.random.default_rng(0).normal(0, 0.005, len(rt))
+        return 0.03 + noise + height * np.exp(-0.5 * ((rt - 700) / 5) ** 2) + np.where(rt == 800, spike, 0)
+
+    return cf3
+
+
+AFTER_AIR = QCConfig(sample_rt_start=500)  # the runs of write_run last 1000 s
+
+
+def test_compounds_eluted_is_ok(tmp_path):
+    qc = check(write_run(tmp_path / "241007.0423.air.1.h5", cf3=cf3_trace(10)), AFTER_AIR)
+    assert qc.ok and qc.sample_height == pytest.approx(10, rel=0.05)
+    assert "compound peaks" in str(qc)
+
+
+def test_low_signal(tmp_path):
+    # as 261204.0229.air.1: trap 2 not heated, only the baseline of CF3 after the air part
+    qc = check(write_run(tmp_path / "241007.0423.air.1.h5", cf3=cf3_trace(0.005, spike=5)), AFTER_AIR)
+    assert qc.status == "low_signal" and not qc.ok
+    assert qc.sample_height < 0.05  # the spike of one scan is not a peak
+    assert "CF3 peaks at most" in qc.message and "after 500 s" in qc.message and "normal ~10" in qc.message
+    # the peaks before sample_rt_start (air part) do not count
+    early = check(write_run(tmp_path / "241007.0423.std.1.h5", cf3=cf3_trace(10)), QCConfig(sample_rt_start=800))
+    assert early.status == "low_signal"
+
+
+def test_low_signal_not_checked(tmp_path, caplog):
+    low = cf3_trace(0.005)
+    # a blank has no compounds
+    blank = check(write_run(tmp_path / "241007.0423.blank.0.h5", cf3=low), AFTER_AIR)
+    assert blank.ok and blank.sample_height is None
+    # without PeakData or without CF3 in TofDaq's peak table: not checked, with a warning
+    assert check(write_run(tmp_path / "a.h5"), AFTER_AIR).ok
+    caplog.clear()
+    other = check(write_run(tmp_path / "b.h5", cf3=low, peak_labels=("N2", "nominal")), AFTER_AIR)
+    assert other.ok and other.sample_height is None
+    assert "no CF3 in PeakData" in caplog.text
+    # a run whose filament failed: its status, not low_signal
+    failed = check(write_run(tmp_path / "c.h5", cf3=low, emission=lambda rt: np.where(rt < 600, 0.5, 0.0)),
+                   AFTER_AIR)
+    assert failed.status == "filament_failed" and failed.sample_height is None
+
+
 def test_without_tps2(tmp_path):
     assert check(write_run(tmp_path / "a.h5", tps2=False)).ok
     assert check(write_run(tmp_path / "b.h5", tps2=False, sum_max=50)).status == "no_signal"
@@ -180,3 +227,12 @@ def test_real_broken_filament():
     failed = twutils.check(REAL / "261031.1617.tank.9.h5")
     assert failed.status == "filament_failed" and failed.rt_failure == pytest.approx(196.6, abs=0.2)
     assert twutils.check(REAL / "261031.1747.std.3.h5").status == "filament_off"
+
+
+@pytest.mark.real_data
+@pytest.mark.skipif(not (REAL / "261204.0229.air.1.h5").is_file(), reason="needs /media/Shuttle")
+def test_real_trap_not_heated():
+    """Trap 2 was not heated from 2026-12-04 02:29: nothing eluted (as on 06-24, 07-26)."""
+    assert twutils.check(REAL / "261204.0059.air.1.h5").ok
+    for name in ("261204.0229.air.1", "260624.1606.air.1", "260726.1441.air.1"):
+        assert twutils.check(REAL / f"{name}.h5").status == "low_signal", name

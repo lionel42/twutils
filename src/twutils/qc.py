@@ -1,4 +1,4 @@
-"""Quality check of a run: is there data at all (filament, signal, file)?
+"""Quality check of a run: is there data at all (filament, signal, file, compounds)?
 
 The instrument state is stored by TOFWERK in ``TPS2/TwData`` (writes, buffers,
 channels), with the channel names in ``TPS2/TwInfo``. A broken filament shows
@@ -9,6 +9,11 @@ then only contain noise (``FullSpectra/SumSpectrum`` max ~50 instead of ~1e8).
     qc.status        # 'filament_failed'
     qc.rt_failure    # 196.6 s
     print(qc)        # one line summary
+
+Compounds: the ion ``CF3`` (m/z 69) integrated by TofDaq (``PeakData``) has peaks of ~10 above
+its baseline after the air part of the chromatogram in an air or standard run. When nothing
+elutes (sample not injected: trap 2 not heated on 2026-06-24, 07-26, 11-29, 12-01, 12-04),
+only its baseline is left (peaks < 0.01): ``low_signal``.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ class RunStatus(StrEnum):
     FILAMENT_FAILED = "filament_failed"      #: emission at the start, lost before the end
     SWITCHED_OFF = "switched_off"            #: emission target set to 0 by the acquisition (not a failure)
     NO_SIGNAL = "no_signal"                  #: emission ok but no signal in the spectra
+    LOW_SIGNAL = "low_signal"                #: signal, but (almost) no compound eluted (sample?)
     FILAMENT_UNSTABLE = "filament_unstable"  #: emission lost for a while, back at the end
     OK = "ok"
 
@@ -64,6 +70,16 @@ class QCConfig:
     #: the filament is switched on after the start of the acquisition and warms up (~30 s): no emission
     #: before this rt is not a problem, s
     max_startup: float = 60.0
+    #: ion of ``PeakData`` (label of TofDaq's peak table) whose peaks show that compounds eluted
+    sample_ion: str = "CF3"
+    #: its peaks are looked for after this rt (the air part of the chromatogram before), s
+    sample_rt_start: float = 1400.0
+    #: below this height of its highest peak above its baseline: ``low_signal``
+    min_sample_height: float = 0.5
+    #: height of its highest peak in a normal air or standard run (for the message only)
+    typical_sample_height: float = 10.0
+    #: sample types (from the run name) without the compounds (not checked)
+    no_compound_types: tuple[str, ...] = ("blank",)
 
 @dataclass
 class RunQC:
@@ -80,6 +96,8 @@ class RunQC:
     emission_ratio: float | None = None    # median of monitor / target over the scans with emission
     current_median: float | None = None    # A, median over the scans with emission
     sum_spectrum_max: float | None = None
+    #: highest peak of ``sample_ion`` above its baseline after ``sample_rt_start`` (None: not checked)
+    sample_height: float | None = None
     duration: float | None = None          # s, of the written scans
     n_scans: int | None = None             # written scans
     log: list[str] = field(default_factory=list)  # ``AcquisitionLog/Log`` texts
@@ -108,6 +126,8 @@ class RunQC:
             details.append(f"current {_fmt(self.current_median)} A")
         if self.sum_spectrum_max is not None:
             details.append(f"sum spectrum max {self.sum_spectrum_max:.3g}")
+        if self.sample_height is not None:
+            details.append(f"compound peaks {self.sample_height:.3g}")
         if self.duration is not None:
             details.append(f"{self.duration:.0f} s")
         text = f"{self.name:<24} {self.status:<17}"
@@ -123,7 +143,7 @@ def _fmt(value: float | None) -> str:
 
 
 def check(path: str | PathLike, config: QCConfig | None = None) -> RunQC:
-    """Check that a run has data: readable file, filament emission, signal, duration.
+    """Check that a run has data: readable file, filament emission, signal, duration, compounds.
 
     Never raises for a bad file (``unreadable``); other errors (bugs) are raised.
     """
@@ -238,7 +258,40 @@ def _check(run: TofFile, config: QCConfig) -> RunQC:
                                                             config.max_startup)).any():
         qc.status = RunStatus.FILAMENT_UNSTABLE
         qc.message = f"no filament emission during {100 * lost.mean():.1f} % of the run"
+    if qc.status in (RunStatus.OK, RunStatus.FILAMENT_UNSTABLE):
+        _check_compounds(run, rt, qc, config)
     return qc
+
+
+def peak_height(trace: np.ndarray, smooth: int = 5) -> float:
+    """Height of the highest peak of a trace above its baseline (median): of the running median
+    over ``smooth`` scans, a peak of a single scan (spike) left out."""
+    if len(trace) >= smooth > 1:
+        trace = np.median(np.lib.stride_tricks.sliding_window_view(trace, smooth), axis=1)
+    return float(np.max(trace) - np.median(trace)) if len(trace) else 0.0
+
+
+def _check_compounds(run: TofFile, rt: np.ndarray, qc: RunQC, config: QCConfig) -> None:
+    """``low_signal`` if the peaks of ``sample_ion`` after ``sample_rt_start`` are below
+    ``min_sample_height`` above the baseline. Not checked (``sample_height`` None): a sample type
+    without the compounds (blank), no PeakData or no ``sample_ion`` in TofDaq's peak table."""
+    sample_type = run.name_info.get("sample_type")
+    if sample_type in config.no_compound_types:
+        return
+    trace = run.peak_data([config.sample_ion]).get(config.sample_ion)
+    if trace is None:
+        logger.warning("%s: no %s in PeakData (TofDaq's peak table): compounds not checked",
+                       run.path.name, config.sample_ion)
+        return
+    after = trace[rt[: len(trace)] > config.sample_rt_start]
+    if not len(after):
+        return
+    qc.sample_height = peak_height(after)
+    if qc.sample_height < config.min_sample_height:
+        qc.status = RunStatus.LOW_SIGNAL
+        qc.message = (f"{config.sample_ion} peaks at most {qc.sample_height:.2g} above the baseline after "
+                      f"{config.sample_rt_start:.0f} s (minimum {config.min_sample_height:g}, normal "
+                      f"~{config.typical_sample_height:g}): almost nothing eluted, was the sample injected?")
 
 
 def check_files(paths, config: QCConfig | None = None) -> Iterator[RunQC]:

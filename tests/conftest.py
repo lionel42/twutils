@@ -109,9 +109,11 @@ QC_CHANNELS = ["Ionizer status monitor []", "FILAMENT_SELECT target []", "FILAME
 
 
 def write_run(path, emission=None, target=None, sum_max: float = 1e8, unwritten: int = 0,
-              n_writes: int = QC_WRITES, tps2: bool = True, attrs: bool = False):
+              n_writes: int = QC_WRITES, tps2: bool = True, attrs: bool = False, cf3=None,
+              peak_labels=("N2", "CF3", "Xe+")):
     """A run with the TPS2 filament channels: ``emission`` / ``target`` functions of rt (default 0.5 mA).
-    Without ``attrs``, the written scans are found from ``BufTimes``."""
+    Without ``attrs``, the written scans are found from ``BufTimes``. ``cf3``: function of rt, the
+    ``CF3`` trace of ``PeakData`` (with ``peak_labels``; none without)."""
     n = n_writes * QC_BUFS
     rt = np.arange(n) * QC_DT
     target_values = np.full(n, 0.5) if target is None else target(rt)
@@ -132,6 +134,15 @@ def write_run(path, emission=None, target=None, sum_max: float = 1e8, unwritten:
             f.create_dataset("TPS2/TwData", data=tps.reshape(n_writes, QC_BUFS, len(QC_CHANNELS)),
                              chunks=(1, 1, len(QC_CHANNELS)))
             f.create_dataset("TPS2/TwInfo", data=np.array([c.encode() for c in QC_CHANNELS], dtype="S256"))
+        if cf3 is not None:
+            peaks = np.ones((n, len(peak_labels)), dtype=np.float32)
+            if "CF3" in peak_labels:
+                peaks[:, peak_labels.index("CF3")] = cf3(rt)
+            f.create_dataset("PeakData/PeakData", data=peaks.reshape(n_writes, QC_BUFS, 1, len(peak_labels)))
+            table = np.array([(label.encode(), 1.0, 0.5, 1.5) for label in peak_labels],
+                             dtype=[("label", "S64"), ("mass", "<f4"), ("lower integration limit", "<f4"),
+                                    ("upper integration limit", "<f4")])
+            f.create_dataset("PeakData/PeakTable", data=table)
     return path
 
 

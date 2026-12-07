@@ -243,6 +243,32 @@ class TofFile:
             return []
         return [_scalar(text) if isinstance(text, bytes) else str(text) for text in log["logtext"]]
 
+    # --- ions integrated by the acquisition (PeakData) -------------------------
+
+    def peak_data(self, labels: list[str], segment: int = 0) -> dict[str, np.ndarray]:
+        """Traces of the ions of ``PeakData/PeakData`` whose label (``PeakData/PeakTable``) is in
+        ``labels``, over the written scans (the missing labels left out; empty without PeakData).
+
+        TofDaq integrates the ions of its peak table during the acquisition (e.g. ``CF3``, ``Xe+``),
+        with its own mass calibration: no calibration needed, a small dataset (fast to read).
+        The unit is TofDaq's (not stored in the file).
+        """
+        with self._file() as f:
+            if "PeakData/PeakData" not in f or "PeakData/PeakTable" not in f:
+                return {}
+            table = f["PeakData/PeakTable"][()]
+            if table.dtype.names is None or "label" not in table.dtype.names:
+                return {}
+            names = [_scalar(x) if isinstance(x, bytes) else str(x) for x in table["label"]]
+            wanted = [i for i, name in enumerate(names) if name in labels]
+            if not wanted:
+                return {}
+            dataset = f["PeakData/PeakData"]
+            if dataset.ndim != 4 or dataset.shape[3] != len(names):
+                return {}
+            data = dataset[:, :, segment, :].reshape(-1, len(names))[: self.n_scans]
+        return {names[i]: data[:, i].astype(float) for i in wanted}
+
     # --- instrument channels (TPS2) --------------------------------------------
 
     def tps2_names(self) -> list[str]:
